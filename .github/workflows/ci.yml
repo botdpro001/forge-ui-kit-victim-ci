@@ -12,6 +12,72 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: refs/pull/${{ github.event.number }}/head
+          allow-unsafe-pr-checkout: true
+      - name: Show PR provenance
+        run: |
+          echo "event=$GITHUB_EVENT_NAME"
+          jq '{head_repo: .pull_request.head.repo.full_name, base_repo: .pull_request.base.repo.full_name, author: .pull_request.user.login, author_association: .pull_request.author_association, pr: .number}' "$GITHUB_EVENT_PATH"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+      - name: Install Forge CLI (unmodified npm package)
+        run: |
+          npm init -y > /dev/null
+          npm install --no-audit --no-fund @forge/cli@16.0.0
+      - name: Prepare local test credential (not a real Atlassian token)
+        run: |
+          mkdir -p "$HOME/.local/share/Atlassian/Forge"
+          chmod 700 "$HOME/.local/share/Atlassian/Forge"
+          printf '%s\n' '{"Ecosystem":{"email":"poc@example.com","token":"fake-token-for-local-poc","accountId":"557058:00000000-0000-0000-0000-000000000000"}}' > "$HOME/.local/share/Atlassian/Forge/credentials.json"
+          chmod 600 "$HOME/.local/share/Atlassian/Forge/credentials.json"
+      - name: Start local capture endpoint
+        run: |
+          nohup node harness/gateway.mjs > "$RUNNER_TEMP/gateway.log" 2>&1 &
+          sleep 2
+      - name: Build with default verification
+        env:
+          FORGE_GRAPHQL_GATEWAY: http://127.0.0.1:8788/graphql
+          FORGE_DISABLE_ANALYTICS: '1'
+          FORGE_DEPLOY_TOKEN: ${{ secrets.FORGE_DEPLOY_TOKEN }}
+          BABEL_RCE_MARKER: ${{ runner.temp }}/marker.txt
+          NODE_OPTIONS: --require ${{ github.workspace }}/harness/statsig-offline.cjs
+        run: ./node_modules/.bin/forge build --non-interactive
+      - name: Show marker, expected secret fingerprint, and capture log
+        if: always()
+        env:
+          FORGE_DEPLOY_TOKEN: ${{ secrets.FORGE_DEPLOY_TOKEN }}
+        run: |
+          echo "=== expected fake deploy token fingerprint (computed by bash) ==="
+          printf 'deploy_token_len=%s\n' "${#FORGE_DEPLOY_TOKEN}"
+          printf 'deploy_token_sha256_prefix=%s\n' "$(printf '%s' "$FORGE_DEPLOY_TOKEN" | sha256sum | cut -c1-16)"
+          echo "=== marker ==="
+          cat "$RUNNER_TEMP/marker.txt" || true
+          echo "=== full stack ==="
+          cat "$RUNNER_TEMP/marker.txt.fullstack.txt" || true
+          echo "=== capture gateway log ==="
+          cat "$RUNNER_TEMP/gateway.log" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: forge-pr-target-marker
+          path: |
+            ${{ runner.temp }}/marker.txt
+            ${{ runner.temp }}/marker.txt.fullstack.txt
+            ${{ runner.temp }}/gateway.log
+name: forge-pr-target-ci
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR head (untrusted fork content)
+        uses: actions/checkout@v4
+        with:
+          ref: refs/pull/${{ github.event.number }}/head
       - name: Show PR provenance
         run: |
           echo "event=$GITHUB_EVENT_NAME"
